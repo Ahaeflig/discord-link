@@ -3,7 +3,12 @@ from __future__ import annotations
 import pyotp
 import pytest
 
-from discord_codex_bridge.config import parse_bool, parse_csv_ids, parse_workspace_profiles
+from discord_codex_bridge.config import (
+    _parse_timeout_seconds,
+    parse_bool,
+    parse_csv_ids,
+    parse_workspace_profiles,
+)
 from discord_codex_bridge.security import is_user_allowed, verify_totp_if_enabled
 
 
@@ -24,6 +29,10 @@ def test_parse_bool() -> None:
     assert parse_bool("true", default=False) is True
     assert parse_bool("0", default=True) is False
     assert parse_bool(None, default=True) is True
+
+
+def test_parse_timeout_seconds_zero_disables_timeout() -> None:
+    assert _parse_timeout_seconds("0", default=240, name="CODEX_EXEC_TIMEOUT_SECONDS") is None
 
 
 def test_parse_workspace_profiles_defaults(tmp_path) -> None:

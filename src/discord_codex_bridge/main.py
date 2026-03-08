@@ -29,7 +29,7 @@ def main() -> None:
         session = CodexExecSessionManager(settings)
 
     bot = BridgeBot(settings=settings, session=session)
-    bot.run(settings.discord_bot_token)
+    bot.run(settings.discord_bot_token, log_handler=None)
 
 
 if __name__ == "__main__":

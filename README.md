@@ -1,55 +1,54 @@
 # Discord Codex Bridge
 
-A minimal, security-focused bridge that lets authorized Discord users control a dedicated Codex session from Discord.
+Control a Codex session from Discord with user/channel allowlists and optional TOTP.
 
-## What it does
+## What It Does
 
-- Starts/stops/restarts one named Codex session.
+- Starts, stops, restarts, and checks one named Codex session from Discord.
 - Relays Discord prompts and image attachments to Codex.
-- Streams Codex output back into Discord.
-- Restricts access with channel and user/role allowlists.
-- Optionally requires TOTP (6-digit code) for sensitive actions (`start/stop/restart/interrupt`).
+- Restricts access to configured Discord channels plus an explicit user or role allowlist.
+- Optionally requires a 6-digit TOTP code for sensitive lifecycle actions.
+- Supports allowlisted workspace profiles so Discord users cannot choose arbitrary paths.
 
-## Security model
+This project does not expose arbitrary shell execution over Discord. It only forwards prompts to a Codex session you configure locally.
 
-- Only users in `DISCORD_ALLOWED_USER_IDS` (or roles in `DISCORD_ALLOWED_ROLE_IDS`) are allowed.
-- Commands only work in `DISCORD_BRIDGE_CHANNEL_IDS`.
-- Optional `CONTROL_TOTP_SECRET` adds a second factor for lifecycle controls.
-- When passive bridge is enabled, every authorized message in allowed channels is forwarded.
+## Security Model
 
-This project intentionally does **not** expose arbitrary shell command execution via Discord.
+- Only channels in `DISCORD_BRIDGE_CHANNEL_IDS` can control the bridge.
+- Only users in `DISCORD_ALLOWED_USER_IDS` or roles in `DISCORD_ALLOWED_ROLE_IDS` are authorized.
+- `CONTROL_TOTP_SECRET` adds a second factor for `/session start`, `/session stop`, `/session restart`, and `/session interrupt`.
+- Workspace access is constrained to named directories from `BRIDGE_WORKSPACE_PROFILES`.
+- `CODEX_START_COMMAND='codex -a never -s workspace-write'` is the recommended baseline for a shared setup.
 
-## Backend modes
-
-- `BRIDGE_BACKEND=tmux`:
-  - Uses a live interactive Codex TUI session in tmux.
-  - Can be noisy in Discord due to terminal redraw output.
-- `BRIDGE_BACKEND=exec-json`:
-  - Uses `codex exec --json` per prompt and posts only assistant text.
-  - Keeps context by resuming the same Codex thread after `/session start`.
-  - Recommended for readable Discord output.
-  - `/session interrupt` is not supported in this backend.
-
-## Workspace profiles
-
-- Profiles are allowlisted named workspaces configured in env.
-- `/session start` and `/session restart` can select a profile.
-- Codex is constrained to the selected profile directory (plus any tool-level temporary paths).
-- This avoids accepting arbitrary filesystem paths from Discord messages.
+If you make this repo public, keep the Discord server private, use the allowlists, and avoid `--dangerously-bypass-approvals-and-sandbox` unless the host is fully isolated.
 
 ## Requirements
 
 - Python 3.10+
 - `uv`
-- `tmux` installed on the host
-- A Discord bot token
-- Discord bot with:
-  - `Send Messages`
-  - `Read Message History`
-  - `Use Application Commands`
-  - `Add Reactions` (optional)
+- Codex CLI installed on the host
+- `tmux` if you choose `BRIDGE_BACKEND=tmux`
+- A Discord bot application with a bot token
 
-## Quick start
+## Discord Bot Setup
+
+Create a bot in the Discord Developer Portal and invite it with at least these permissions:
+
+- `Send Messages`
+- `Read Message History`
+- `Use Application Commands`
+- `Attach Files`
+
+If you want passive message forwarding, also enable Message Content Intent in the Developer Portal and set `DISCORD_ENABLE_MESSAGE_CONTENT_INTENT=true`.
+
+## Backend Modes
+
+- `BRIDGE_BACKEND=exec-json`
+  Cleanest option for shared/public-facing use. Each prompt runs through `codex exec --json`, and the bridge posts only assistant text back to Discord.
+- `BRIDGE_BACKEND=tmux`
+  Uses a live interactive Codex TUI inside tmux. This is useful if you want a persistent terminal session, but Discord output can be noisier and the host must have `tmux`.
+
+## Quick Start
 
 1. Install dependencies:
 
@@ -57,30 +56,39 @@ This project intentionally does **not** expose arbitrary shell command execution
 uv sync --extra dev
 ```
 
-2. Copy env template and fill values:
+2. Configure env and fill in your real Discord IDs and token:
 
 ```bash
 cp .env.example .env
+# or use .envrc + direnv
 ```
 
 3. Start bot:
 
 ```bash
+eval "$(direnv export bash)"  # if you use direnv
 uv run discord-codex-bridge
 ```
 
-If you use `direnv`:
+## Required Env Vars
 
-```bash
-eval "$(direnv export bash)"
-uv run discord-codex-bridge
-```
+- `DISCORD_BOT_TOKEN`
+- `DISCORD_BRIDGE_CHANNEL_IDS`
+- `DISCORD_ALLOWED_USER_IDS`
 
-## Discord usage
+Useful:
 
-All slash commands are under `/session`.
+- `DISCORD_COMMAND_GUILD_IDS` (faster slash command sync)
+- `DISCORD_ALLOWED_ROLE_IDS` (if you want role-based access)
+- `BRIDGE_BACKEND=exec-json` (recommended for clean readable output)
+- `CODEX_EXEC_TIMEOUT_SECONDS=0` (recommended if prompts may run longer than 4 minutes)
+- `BRIDGE_WORKSPACE_PROFILES` and `BRIDGE_DEFAULT_WORKSPACE_PROFILE`
+- `CONTROL_TOTP_SECRET` (recommended for shared setups)
 
-- `/session start [totp_code]`
+## Discord Usage
+
+Slash commands are under `/session`:
+
 - `/session start [totp_code] [profile]`
 - `/session stop [totp_code]`
 - `/session restart [totp_code] [profile]`
@@ -88,15 +96,42 @@ All slash commands are under `/session`.
 - `/session interrupt [totp_code]`
 - `/session send text:<prompt> [image_1] [image_2] [image_3]`
 
-Passive bridge input (if enabled):
+When passive bridge is enabled (`DISCORD_PASSIVE_BRIDGE_ENABLED=true`), every authorized message in allowed channels is forwarded to Codex. That requires `DISCORD_ENABLE_MESSAGE_CONTENT_INTENT=true` and Message Content Intent enabled in the Discord Developer Portal.
 
-- Send plain messages in allowed channels (no prefix required).
-- Discord image attachments are passed to Codex when using `BRIDGE_BACKEND=exec-json`.
-- Requires `DISCORD_ENABLE_MESSAGE_CONTENT_INTENT=true` and enabling Message Content Intent in the Discord Developer Portal.
+## OTP / TOTP (6-digit code)
+
+If you set `CONTROL_TOTP_SECRET`, lifecycle commands require a code.
+
+Generate a new secret once:
+
+```bash
+uv run generate-totp-secret
+```
+
+This prints:
+
+- `CONTROL_TOTP_SECRET=<base32-secret>`
+- `Current code: <6 digits>`
+
+Get the **current** code anytime:
+
+```bash
+eval "$(direnv export bash)"
+uv run python -c "import os,pyotp; print(pyotp.TOTP(os.environ['CONTROL_TOTP_SECRET']).now())"
+```
+
+Use that value in commands like:
+
+- `/session start totp_code:123456`
+
+## Sending Images To Codex
+
+- In `exec-json` backend, Discord image attachments are passed to Codex as image inputs.
+- In `tmux` backend, attachment file paths are provided in prompt text.
 
 ## Sending Media Back To Discord
 
-Codex can ask the bridge to upload files by returning this block:
+Codex can ask the bridge to upload files by returning:
 
 ````text
 ```discord_media
@@ -104,44 +139,38 @@ Codex can ask the bridge to upload files by returning this block:
 ```
 ````
 
-- Relative paths are resolved from the active workspace profile.
-- Works with both backends; `exec-json` is recommended for cleaner output.
-- On `/session start` and `/session restart`, the bridge auto-injects a one-time hint so Codex knows this format.
+Relative paths resolve from the active workspace profile.
 
-## Environment variables
+## Workspace Profiles
 
-See `.env.example` for the full list.
+Define allowlisted workspaces. Discord users can choose only from these names; they cannot pass arbitrary filesystem paths.
 
-Required:
+- `BRIDGE_WORKSPACE_PROFILES=name1=/abs/path1,name2=/abs/path2`
+- `BRIDGE_DEFAULT_WORKSPACE_PROFILE=name1`
 
-- `DISCORD_BOT_TOKEN`
-- `DISCORD_BRIDGE_CHANNEL_IDS`
-- `DISCORD_ALLOWED_USER_IDS`
+Then select profile at start/restart via `/session ... profile:<name>`.
 
-Highly recommended:
+## Recommended Codex Command
 
-- `DISCORD_COMMAND_GUILD_IDS` for instant slash command sync in your server
-- `CONTROL_TOTP_SECRET` for 2FA on session lifecycle actions
-- `BRIDGE_WORKSPACE_PROFILES` and `BRIDGE_DEFAULT_WORKSPACE_PROFILE` to define allowed repos
-- `DISCORD_SYSTEM_HINT_ENABLED` to keep the one-time bridge protocol hint enabled
-
-## Generate a TOTP secret
+For safer automation:
 
 ```bash
-uv run generate-totp-secret
+CODEX_START_COMMAND='codex -a never -s workspace-write'
 ```
 
-It prints `CONTROL_TOTP_SECRET=...` and the current 6-digit code.
+Avoid `--dangerously-bypass-approvals-and-sandbox` unless you are in a fully isolated throwaway environment.
 
-## Dev commands
+## Public Repo Checklist
+
+- Do not commit `.env`, `.env.local`, `.envrc`, or generated runtime files.
+- Rotate the Discord bot token before publishing if it was ever exposed outside your machine.
+- Check `git log --all -p` for historical secrets before pushing a public remote.
+- Keep `BRIDGE_WORKSPACE_PROFILES` narrow; do not include your home directory in a shared setup.
+- Prefer `exec-json`, TOTP, explicit user allowlists, and passive bridge disabled by default.
+
+## Dev Commands
 
 ```bash
 uv run ruff check .
-uv run pytest
+uv run python -m pytest
 ```
-
-## Operational notes
-
-- Runtime output log defaults to `.runtime/codex-pane.log`.
-- One active output channel is tracked; session output is posted to the channel where you started/sent last.
-- Keep your Discord server private and limit bot permissions.

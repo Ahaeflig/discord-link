@@ -14,7 +14,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from .codex_exec import CodexExecError, CodexExecSessionManager
-from .config import Settings, WorkspaceProfile, sorted_ids
+from .config import Settings, WorkspaceProfile
 from .media_protocol import MediaItem, extract_media_items
 from .prompting import with_discord_system_hint
 from .security import is_user_allowed, verify_totp_if_enabled
@@ -30,6 +30,32 @@ class AuthContext:
     user_id: int
     role_ids: set[int]
     channel_id: int
+
+
+def build_status_message(
+    settings: Settings,
+    status: object,
+    *,
+    hint_pending: bool,
+    active_channel_id: int | None,
+) -> str:
+    profile_names = ", ".join(sorted(settings.workspace_profiles))
+    return (
+        f"running: `{getattr(status, 'running', None)}`\n"
+        f"backend: `{settings.bridge_backend}`\n"
+        f"exec timeout seconds: `{settings.exec_timeout_seconds}`\n"
+        f"session: `{getattr(status, 'session_name', None)}`\n"
+        f"thread active: `{bool(getattr(status, 'thread_id', None))}`\n"
+        f"active profile: `{getattr(status, 'active_profile', None)}`\n"
+        f"default profile: `{settings.default_workspace_profile}`\n"
+        f"profiles: `{profile_names}`\n"
+        f"system hint enabled: `{settings.system_hint_enabled}`\n"
+        f"system hint pending: `{hint_pending}`\n"
+        f"active output channel: `{active_channel_id}`\n"
+        f"bridge channel count: `{len(settings.bridge_channel_ids)}`\n"
+        f"allowed user count: `{len(settings.allowed_user_ids)}`\n"
+        f"role allowlist enabled: `{bool(settings.allowed_role_ids)}`"
+    )
 
 
 class SessionCog(
@@ -169,29 +195,11 @@ class SessionCog(
             return
 
         status = await asyncio.to_thread(self.bot.session.status)
-        configured_channels = ", ".join(
-            str(channel_id) for channel_id in sorted_ids(self.bot.settings.bridge_channel_ids)
-        )
-        configured_users = ", ".join(
-            str(user_id) for user_id in sorted_ids(self.bot.settings.allowed_user_ids)
-        )
-        profile_names = ", ".join(sorted(self.bot.settings.workspace_profiles))
-
-        body = (
-            f"running: `{status.running}`\n"
-            f"backend: `{self.bot.settings.bridge_backend}`\n"
-            f"session: `{status.session_name}`\n"
-            f"start command: `{status.start_command}`\n"
-            f"thread id: `{getattr(status, 'thread_id', None)}`\n"
-            f"active profile: `{getattr(status, 'active_profile', None)}`\n"
-            f"working directory: `{getattr(status, 'working_directory', None)}`\n"
-            f"default profile: `{self.bot.settings.default_workspace_profile}`\n"
-            f"profiles: `{profile_names}`\n"
-            f"system hint enabled: `{self.bot.settings.system_hint_enabled}`\n"
-            f"system hint pending: `{self.bot._hint_pending}`\n"
-            f"active output channel: `{self.bot.active_channel_id}`\n"
-            f"bridge channels: `{configured_channels}`\n"
-            f"allowed users: `{configured_users}`"
+        body = build_status_message(
+            self.bot.settings,
+            status,
+            hint_pending=self.bot._hint_pending,
+            active_channel_id=self.bot.active_channel_id,
         )
         await interaction.response.send_message(body, ephemeral=True)
 
@@ -365,6 +373,11 @@ class BridgeBot(commands.Bot):
             ),
             self.settings.default_workspace_profile,
         )
+        log.info(
+            "Bridge backend: %s (exec timeout seconds=%s)",
+            self.settings.bridge_backend,
+            self.settings.exec_timeout_seconds,
+        )
         log.info("System hint enabled: %s", self.settings.system_hint_enabled)
 
     async def on_message(self, message: discord.Message) -> None:
@@ -396,11 +409,13 @@ class BridgeBot(commands.Bot):
                 text=payload,
                 attachments=attachments,
             )
-        except SESSION_ERRORS:
-            await message.reply(
-                "Codex session is not running. Use `/session start`.",
-                mention_author=False,
-            )
+        except SESSION_ERRORS as exc:
+            error_text = str(exc).strip() or "unknown error"
+            if "not running" in error_text.lower():
+                reply_text = "Codex session is not running. Use `/session start`."
+            else:
+                reply_text = f"Send failed: {error_text}"
+            await message.reply(reply_text, mention_author=False)
             return
 
         self.active_channel_id = message.channel.id

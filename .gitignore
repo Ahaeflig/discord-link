@@ -3,7 +3,10 @@ __pycache__/
 .venv/
 *.egg-info/
 .env
+.env.*
+!.env.example
 .envrc
+.direnv/
 .runtime/
 .pytest_cache/
 .ruff_cache/

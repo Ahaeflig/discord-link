@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -38,7 +39,7 @@ class CodexExecSessionManager:
         return ExecSessionStatus(
             running=self._active,
             session_name=self._settings.session_name,
-            start_command="codex exec --json",
+            start_command=self._display_start_command(),
             thread_id=self._thread_id,
             active_profile=active_profile,
             working_directory=str(active_cwd),
@@ -83,14 +84,29 @@ class CodexExecSessionManager:
 
         with self._lock:
             command = self._build_command(text, image_paths=image_paths or [])
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                check=False,
-                cwd=str(self._active_cwd),
-                timeout=self._settings.exec_timeout_seconds,
-            )
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    cwd=str(self._active_cwd),
+                    timeout=self._settings.exec_timeout_seconds,
+                )
+            except subprocess.TimeoutExpired as exc:
+                timeout_seconds = self._settings.exec_timeout_seconds
+                if timeout_seconds is None:
+                    detail = "codex exec timed out"
+                else:
+                    detail = f"codex exec timed out after {timeout_seconds} seconds"
+                guidance = (
+                    "increase CODEX_EXEC_TIMEOUT_SECONDS or "
+                    "set it to 0 to disable timeout"
+                )
+                raise CodexExecError(
+                    f"{detail}; {guidance}"
+                ) from exc
+
             if result.returncode != 0:
                 error = result.stderr.strip() or result.stdout.strip() or "unknown codex exec error"
                 raise CodexExecError(f"codex exec failed: {error}")
@@ -98,13 +114,24 @@ class CodexExecSessionManager:
             return self._parse_json_output(result.stdout)
 
     def _build_command(self, prompt: str, *, image_paths: list[Path]) -> list[str]:
-        base = ["codex", "exec"]
+        base = self._build_exec_base()
         if self._thread_id:
             base.extend(["resume", self._thread_id])
         for image_path in image_paths:
             base.extend(["-i", str(image_path)])
         base.extend(["--skip-git-repo-check", "--json", prompt])
         return base
+
+    def _build_exec_base(self) -> list[str]:
+        command_parts = shlex.split(self._settings.codex_start_command)
+        if not command_parts:
+            raise CodexExecError("CODEX_START_COMMAND resolved to an empty command")
+        if command_parts[-1] != "exec":
+            command_parts.append("exec")
+        return command_parts
+
+    def _display_start_command(self) -> str:
+        return f"{shlex.join(self._build_exec_base())} --json"
 
     def _parse_json_output(self, output: str) -> str:
         messages: list[str] = []

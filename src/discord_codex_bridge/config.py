@@ -114,6 +114,17 @@ def _parse_positive_int(raw: str | None, *, default: int, name: str) -> int:
     return value
 
 
+def _parse_timeout_seconds(raw: str | None, *, default: int | None, name: str) -> int | None:
+    if raw is None:
+        return default
+    value = int(raw)
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0")
+    if value == 0:
+        return None
+    return value
+
+
 @dataclass(slots=True)
 class Settings:
     discord_bot_token: str
@@ -124,7 +135,7 @@ class Settings:
     message_content_intent_enabled: bool
     system_hint_enabled: bool
     bridge_backend: str
-    exec_timeout_seconds: int
+    exec_timeout_seconds: int | None
     workspace_profiles: dict[str, WorkspaceProfile]
     default_workspace_profile: str
     session_name: str
@@ -170,9 +181,9 @@ class Settings:
                 default=True,
             ),
             bridge_backend=os.getenv("BRIDGE_BACKEND", "tmux").strip().lower(),
-            exec_timeout_seconds=_parse_positive_int(
+            exec_timeout_seconds=_parse_timeout_seconds(
                 os.getenv("CODEX_EXEC_TIMEOUT_SECONDS"),
-                default=240,
+                default=None,
                 name="CODEX_EXEC_TIMEOUT_SECONDS",
             ),
             workspace_profiles=workspace_profiles,
