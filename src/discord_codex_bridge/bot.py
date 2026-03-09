@@ -86,14 +86,15 @@ class SessionCog(
         try:
             selected_profile = self.bot.resolve_profile(profile)
         except ValueError as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await self.bot._safe_respond(interaction, str(exc))
             return
 
-        await interaction.response.defer(ephemeral=True)
+        if not await self.bot._safe_defer(interaction):
+            return
         try:
             started = await asyncio.to_thread(self.bot.session.start, selected_profile)
         except SESSION_ERRORS as exc:
-            await interaction.followup.send(f"Start failed: {exc}", ephemeral=True)
+            await self.bot._safe_respond(interaction, f"Start failed: {exc}")
             return
 
         if started:
@@ -101,12 +102,12 @@ class SessionCog(
             self.bot._hint_pending = self.bot.settings.system_hint_enabled
             if self.bot.is_tmux_backend:
                 self.bot.reset_output_offset()
-            await interaction.followup.send(
+            await self.bot._safe_respond(
+                interaction,
                 (
                     f"Session `{self.bot.settings.session_name}` started in this channel "
                     f"with profile `{selected_profile.name}`."
                 ),
-                ephemeral=True,
             )
             return
 
@@ -115,13 +116,13 @@ class SessionCog(
             self.bot.seek_output_to_end()
         current_status = await asyncio.to_thread(self.bot.session.status)
         current_profile = getattr(current_status, "active_profile", None)
-        await interaction.followup.send(
+        await self.bot._safe_respond(
+            interaction,
             (
                 f"Session `{self.bot.settings.session_name}` is already running. "
                 f"Current profile is `{current_profile}`. "
                 "Attached this channel to live output."
             ),
-            ephemeral=True,
         )
 
     @app_commands.command(name="stop", description="Stop the active Codex session")
@@ -134,19 +135,20 @@ class SessionCog(
         ):
             return
 
-        await interaction.response.defer(ephemeral=True)
+        if not await self.bot._safe_defer(interaction):
+            return
         try:
             stopped = await asyncio.to_thread(self.bot.session.stop)
         except SESSION_ERRORS as exc:
-            await interaction.followup.send(f"Stop failed: {exc}", ephemeral=True)
+            await self.bot._safe_respond(interaction, f"Stop failed: {exc}")
             return
 
         if stopped:
             self.bot._hint_pending = False
-            await interaction.followup.send("Session stopped.", ephemeral=True)
+            await self.bot._safe_respond(interaction, "Session stopped.")
             return
 
-        await interaction.followup.send("Session was not running.", ephemeral=True)
+        await self.bot._safe_respond(interaction, "Session was not running.")
 
     @app_commands.command(name="restart", description="Stop and start a clean Codex session")
     @app_commands.describe(
@@ -169,23 +171,24 @@ class SessionCog(
         try:
             selected_profile = self.bot.resolve_profile(profile)
         except ValueError as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await self.bot._safe_respond(interaction, str(exc))
             return
 
-        await interaction.response.defer(ephemeral=True)
+        if not await self.bot._safe_defer(interaction):
+            return
         try:
             await asyncio.to_thread(self.bot.session.restart, selected_profile)
         except SESSION_ERRORS as exc:
-            await interaction.followup.send(f"Restart failed: {exc}", ephemeral=True)
+            await self.bot._safe_respond(interaction, f"Restart failed: {exc}")
             return
 
         self.bot.active_channel_id = interaction.channel_id
         self.bot._hint_pending = self.bot.settings.system_hint_enabled
         if self.bot.is_tmux_backend:
             self.bot.reset_output_offset()
-        await interaction.followup.send(
+        await self.bot._safe_respond(
+            interaction,
             f"Session restarted with profile `{selected_profile.name}`.",
-            ephemeral=True,
         )
 
     @app_commands.command(name="status", description="Check Codex session status")
@@ -193,6 +196,8 @@ class SessionCog(
         if not await self.bot.authorize_interaction(interaction):
             return
 
+        if not await self.bot._safe_defer(interaction):
+            return
         status = await asyncio.to_thread(self.bot.session.status)
         body = build_status_message(
             self.bot.settings,
@@ -200,7 +205,7 @@ class SessionCog(
             hint_pending=self.bot._hint_pending,
             active_channel_id=self.bot.active_channel_id,
         )
-        await interaction.response.send_message(body, ephemeral=True)
+        await self.bot._safe_respond(interaction, body)
 
     @app_commands.command(name="interrupt", description="Send Ctrl-C to the Codex session")
     @app_commands.describe(totp_code="Required if CONTROL_TOTP_SECRET is configured")
@@ -219,10 +224,10 @@ class SessionCog(
         try:
             await asyncio.to_thread(self.bot.session.interrupt)
         except SESSION_ERRORS as exc:
-            await interaction.response.send_message(f"Interrupt failed: {exc}", ephemeral=True)
+            await self.bot._safe_respond(interaction, f"Interrupt failed: {exc}")
             return
 
-        await interaction.response.send_message("Sent Ctrl-C.", ephemeral=True)
+        await self.bot._safe_respond(interaction, "Sent Ctrl-C.")
 
     @app_commands.command(name="send", description="Send one prompt line into Codex")
     @app_commands.describe(
@@ -244,7 +249,8 @@ class SessionCog(
 
         attachments = [item for item in [image_1, image_2, image_3] if item is not None]
 
-        await interaction.response.defer(ephemeral=True)
+        if not await self.bot._safe_defer(interaction):
+            return
         try:
             await self.bot.forward_prompt(
                 text=text,
@@ -252,11 +258,11 @@ class SessionCog(
                 stream_channel=interaction.channel if self.bot.is_exec_backend else None,
             )
         except SESSION_ERRORS as exc:
-            await interaction.followup.send(f"Send failed: {exc}", ephemeral=True)
+            await self.bot._safe_respond(interaction, f"Send failed: {exc}")
             return
 
         self.bot.active_channel_id = interaction.channel_id
-        await interaction.followup.send("Prompt sent.", ephemeral=True)
+        await self.bot._safe_respond(interaction, "Prompt sent.")
 
 
 class BridgeBot(commands.Bot):
@@ -566,11 +572,57 @@ class BridgeBot(commands.Bot):
         with contextlib.suppress(Exception):
             shutil.rmtree(batch_dir, ignore_errors=True)
 
-    async def _safe_respond(self, interaction: discord.Interaction, text: str) -> None:
+    async def _safe_defer(
+        self,
+        interaction: discord.Interaction,
+        *,
+        ephemeral: bool = True,
+    ) -> bool:
         if interaction.response.is_done():
-            await interaction.followup.send(text, ephemeral=True)
-            return
-        await interaction.response.send_message(text, ephemeral=True)
+            return True
+
+        try:
+            await interaction.response.defer(ephemeral=ephemeral)
+        except discord.NotFound:
+            self._log_expired_interaction(interaction, action="defer")
+            return False
+        except discord.HTTPException:
+            log.exception(
+                "Failed to defer interaction for command=%s channel=%s user=%s",
+                getattr(getattr(interaction, "command", None), "qualified_name", None),
+                interaction.channel_id,
+                getattr(interaction.user, "id", None),
+            )
+            return False
+        return True
+
+    async def _safe_respond(self, interaction: discord.Interaction, text: str) -> bool:
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(text, ephemeral=True)
+            else:
+                await interaction.response.send_message(text, ephemeral=True)
+        except discord.NotFound:
+            self._log_expired_interaction(interaction, action="respond")
+            return False
+        except discord.HTTPException:
+            log.exception(
+                "Failed to send interaction response for command=%s channel=%s user=%s",
+                getattr(getattr(interaction, "command", None), "qualified_name", None),
+                interaction.channel_id,
+                getattr(interaction.user, "id", None),
+            )
+            return False
+        return True
+
+    def _log_expired_interaction(self, interaction: discord.Interaction, *, action: str) -> None:
+        log.warning(
+            "Dropped interaction %s for command=%s channel=%s user=%s: interaction expired",
+            action,
+            getattr(getattr(interaction, "command", None), "qualified_name", None),
+            interaction.channel_id,
+            getattr(interaction.user, "id", None),
+        )
 
     def _authorize_context(self, context: AuthContext) -> tuple[bool, str | None]:
         check = is_user_allowed(
