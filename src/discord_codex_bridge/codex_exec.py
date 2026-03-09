@@ -4,6 +4,7 @@ import json
 import shlex
 import subprocess
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -74,7 +75,12 @@ class CodexExecSessionManager:
     def interrupt(self) -> None:
         raise CodexExecError("Interrupt is not supported in exec-json backend")
 
-    def send_text(self, text: str, image_paths: list[Path] | None = None) -> str:
+    def send_text(
+        self,
+        text: str,
+        image_paths: list[Path] | None = None,
+        on_message: Callable[[str], None] | None = None,
+    ) -> str:
         if not text.strip():
             raise CodexExecError("Prompt cannot be empty")
         if not self._active:
@@ -85,15 +91,54 @@ class CodexExecSessionManager:
         with self._lock:
             command = self._build_command(text, image_paths=image_paths or [])
             try:
-                result = subprocess.run(
+                process = subprocess.Popen(
                     command,
-                    capture_output=True,
                     text=True,
-                    check=False,
                     cwd=str(self._active_cwd),
-                    timeout=self._settings.exec_timeout_seconds,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=1,
                 )
+            except OSError as exc:
+                raise CodexExecError(f"codex exec failed: {exc}") from exc
+
+            stdout_lines: list[str] = []
+            stderr_chunks: list[str] = []
+            parse_error: list[str] = []
+
+            def read_stdout() -> None:
+                if process.stdout is None:
+                    return
+
+                for raw_line in process.stdout:
+                    stdout_lines.append(raw_line)
+                    line = raw_line.strip()
+                    if not line or not line.startswith("{"):
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    error = self._handle_event(event, on_message=on_message)
+                    if error is not None:
+                        parse_error.append(error)
+
+            def read_stderr() -> None:
+                if process.stderr is None:
+                    return
+                stderr_chunks.append(process.stderr.read())
+
+            stdout_thread = threading.Thread(target=read_stdout, daemon=True)
+            stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+            stdout_thread.start()
+            stderr_thread.start()
+
+            try:
+                process.wait(timeout=self._settings.exec_timeout_seconds)
             except subprocess.TimeoutExpired as exc:
+                process.kill()
+                process.wait()
                 timeout_seconds = self._settings.exec_timeout_seconds
                 if timeout_seconds is None:
                     detail = "codex exec timed out"
@@ -106,12 +151,21 @@ class CodexExecSessionManager:
                 raise CodexExecError(
                     f"{detail}; {guidance}"
                 ) from exc
+            finally:
+                stdout_thread.join()
+                stderr_thread.join()
 
-            if result.returncode != 0:
-                error = result.stderr.strip() or result.stdout.strip() or "unknown codex exec error"
+            stdout = "".join(stdout_lines)
+            stderr = "".join(stderr_chunks)
+
+            if parse_error:
+                raise CodexExecError(parse_error[0])
+
+            if process.returncode != 0:
+                error = stderr.strip() or stdout.strip() or "unknown codex exec error"
                 raise CodexExecError(f"codex exec failed: {error}")
 
-            return self._parse_json_output(result.stdout)
+            return self._parse_json_output(stdout)
 
     def _build_command(self, prompt: str, *, image_paths: list[Path]) -> list[str]:
         base = self._build_exec_base()
@@ -145,27 +199,44 @@ class CodexExecSessionManager:
             except json.JSONDecodeError:
                 continue
 
-            event_type = event.get("type")
-            if event_type == "thread.started":
-                thread_id = event.get("thread_id")
-                if isinstance(thread_id, str) and thread_id:
-                    self._thread_id = thread_id
-                continue
-
-            if event_type == "turn.failed":
-                error = event.get("error")
-                message = error.get("message") if isinstance(error, dict) else None
-                raise CodexExecError(message or "Codex exec turn failed")
-
-            if event_type == "item.completed":
-                item = event.get("item")
-                if not isinstance(item, dict):
-                    continue
-                if item.get("type") == "agent_message":
-                    text = item.get("text")
-                    if isinstance(text, str) and text.strip():
-                        messages.append(text.strip())
+            error = self._handle_event(event, on_message=messages.append)
+            if error is not None:
+                raise CodexExecError(error)
 
         if messages:
             return "\n\n".join(messages)
         return "(No assistant text returned.)"
+
+    def _handle_event(
+        self,
+        event: dict[str, object],
+        *,
+        on_message: Callable[[str], None] | None,
+    ) -> str | None:
+        event_type = event.get("type")
+        if event_type == "thread.started":
+            thread_id = event.get("thread_id")
+            if isinstance(thread_id, str) and thread_id:
+                self._thread_id = thread_id
+            return None
+
+        if event_type == "turn.failed":
+            error = event.get("error")
+            message = error.get("message") if isinstance(error, dict) else None
+            return message or "Codex exec turn failed"
+
+        if event_type != "item.completed":
+            return None
+
+        item = event.get("item")
+        if not isinstance(item, dict):
+            return None
+        if item.get("type") != "agent_message":
+            return None
+
+        text = item.get("text")
+        if isinstance(text, str) and text.strip():
+            clean = text.strip()
+            if on_message is not None:
+                on_message(clean)
+        return None
