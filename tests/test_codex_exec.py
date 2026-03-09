@@ -9,6 +9,42 @@ from discord_codex_bridge.codex_exec import CodexExecError, CodexExecSessionMana
 from discord_codex_bridge.config import WorkspaceProfile
 
 
+class _FakeReadable:
+    def __init__(self, content: str) -> None:
+        self._content = content
+
+    def __iter__(self):
+        return iter(self._content.splitlines(keepends=True))
+
+    def read(self) -> str:
+        return self._content
+
+
+class _FakePopen:
+    def __init__(
+        self,
+        *,
+        stdout: str = "",
+        stderr: str = "",
+        returncode: int = 0,
+        wait_error: subprocess.TimeoutExpired | None = None,
+    ) -> None:
+        self.stdout = _FakeReadable(stdout)
+        self.stderr = _FakeReadable(stderr)
+        self.returncode = returncode
+        self._wait_error = wait_error
+        self.killed = False
+
+    def wait(self, timeout: int | None = None) -> int:
+        if self._wait_error is not None and not self.killed:
+            raise self._wait_error
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
 def _settings(tmp_path, *, codex_start_command: str, exec_timeout_seconds: int | None):
     profile = WorkspaceProfile(name="default", cwd=tmp_path.resolve())
     return SimpleNamespace(
@@ -48,10 +84,12 @@ def test_send_text_wraps_subprocess_timeout(tmp_path, monkeypatch: pytest.Monkey
     manager = CodexExecSessionManager(settings)
     manager.start()
 
-    def fake_run(*args, **kwargs):  # noqa: ANN002, ANN003
-        raise subprocess.TimeoutExpired(cmd=["codex", "exec"], timeout=kwargs["timeout"])
+    def fake_popen(*args, **kwargs):  # noqa: ANN002, ANN003
+        return _FakePopen(
+            wait_error=subprocess.TimeoutExpired(cmd=["codex", "exec"], timeout=45)
+        )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     with pytest.raises(CodexExecError, match="timed out after 45 seconds"):
         manager.send_text("hello")
@@ -62,15 +100,39 @@ def test_send_text_supports_disabled_timeout(tmp_path, monkeypatch: pytest.Monke
     manager = CodexExecSessionManager(settings)
     manager.start()
 
-    def fake_run(*args, **kwargs):  # noqa: ANN002, ANN003
-        assert kwargs["timeout"] is None
-        return subprocess.CompletedProcess(
-            args=args[0],
-            returncode=0,
-            stdout='{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n',
-            stderr="",
+    def fake_popen(*args, **kwargs):  # noqa: ANN002, ANN003
+        assert "timeout" not in kwargs
+        return _FakePopen(
+            stdout='{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     assert manager.send_text("hello") == "ok"
+
+
+def test_send_text_streams_completed_agent_messages(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(tmp_path, codex_start_command="codex", exec_timeout_seconds=None)
+    manager = CodexExecSessionManager(settings)
+    manager.start()
+
+    def fake_popen(*args, **kwargs):  # noqa: ANN002, ANN003
+        return _FakePopen(
+            stdout=(
+                '{"type":"thread.started","thread_id":"thread-123"}\n'
+                '{"type":"item.completed","item":{"type":"agent_message","text":"first"}}\n'
+                '{"type":"item.completed","item":{"type":"agent_message","text":"second"}}\n'
+            )
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    received: list[str] = []
+    result = manager.send_text("hello", on_message=received.append)
+
+    assert received == ["first", "second"]
+    assert result == "first\n\nsecond"
+    assert manager.status().thread_id == "thread-123"

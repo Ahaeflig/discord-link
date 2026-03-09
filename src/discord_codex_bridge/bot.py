@@ -7,7 +7,6 @@ import shutil
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
 import discord
 from discord import app_commands
@@ -247,9 +246,10 @@ class SessionCog(
 
         await interaction.response.defer(ephemeral=True)
         try:
-            response_text = await self.bot.forward_prompt(
+            await self.bot.forward_prompt(
                 text=text,
                 attachments=attachments,
+                stream_channel=interaction.channel if self.bot.is_exec_backend else None,
             )
         except SESSION_ERRORS as exc:
             await interaction.followup.send(f"Send failed: {exc}", ephemeral=True)
@@ -257,9 +257,6 @@ class SessionCog(
 
         self.bot.active_channel_id = interaction.channel_id
         await interaction.followup.send("Prompt sent.", ephemeral=True)
-
-        if self.bot.is_exec_backend:
-            await self.bot.send_clean_output(interaction.channel, cast(str, response_text))
 
 
 class BridgeBot(commands.Bot):
@@ -405,9 +402,10 @@ class BridgeBot(commands.Bot):
             return
 
         try:
-            response_text = await self.forward_prompt(
+            await self.forward_prompt(
                 text=payload,
                 attachments=attachments,
+                stream_channel=message.channel if self.is_exec_backend else None,
             )
         except SESSION_ERRORS as exc:
             error_text = str(exc).strip() or "unknown error"
@@ -419,8 +417,6 @@ class BridgeBot(commands.Bot):
             return
 
         self.active_channel_id = message.channel.id
-        if self.is_exec_backend:
-            await self.send_clean_output(message.channel, cast(str, response_text))
 
     async def authorize_interaction(
         self,
@@ -474,6 +470,7 @@ class BridgeBot(commands.Bot):
         *,
         text: str,
         attachments: list[discord.Attachment],
+        stream_channel: discord.abc.Messageable | None = None,
     ) -> str | None:
         async with self._forward_lock:
             payload = text.strip()
@@ -488,10 +485,10 @@ class BridgeBot(commands.Bot):
 
             downloaded_files = await self._download_attachments(attachments)
             try:
-                response = await asyncio.to_thread(
-                    self.session.send_text,
+                response = await self._forward_payload(
                     payload,
                     downloaded_files,
+                    stream_channel=stream_channel,
                 )
             finally:
                 self._cleanup_downloaded_files(downloaded_files)
@@ -499,6 +496,52 @@ class BridgeBot(commands.Bot):
             if include_hint:
                 self._hint_pending = False
             return response
+
+    async def _forward_payload(
+        self,
+        payload: str,
+        downloaded_files: list[Path],
+        *,
+        stream_channel: discord.abc.Messageable | None,
+    ) -> str | None:
+        if not self.is_exec_backend or stream_channel is None:
+            return await asyncio.to_thread(
+                self.session.send_text,
+                payload,
+                downloaded_files,
+            )
+
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        def on_message(message: str) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, message)
+
+        def run_stream() -> str:
+            try:
+                return self.session.send_text(
+                    payload,
+                    downloaded_files,
+                    on_message,
+                )
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        async def drain_messages() -> None:
+            while True:
+                message = await queue.get()
+                if message is None:
+                    return
+                await self.send_clean_output(stream_channel, message)
+
+        drain_task = asyncio.create_task(drain_messages())
+        try:
+            response = await asyncio.to_thread(run_stream)
+            await drain_task
+            return response
+        except Exception:
+            await drain_task
+            raise
 
     async def _download_attachments(self, attachments: list[discord.Attachment]) -> list[Path]:
         if not attachments:
